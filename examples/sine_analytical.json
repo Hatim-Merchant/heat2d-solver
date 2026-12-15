@@ -1,0 +1,26 @@
+{
+  "domain": {
+    "lx": 2.0,
+    "ly": 1.0,
+    "nx": 41,
+    "ny": 21
+  },
+  "physics": {
+    "alpha": 0.05
+  },
+  "time": {
+    "t_end": 0.2,
+    "cfl_factor": 0.8,
+    "save_every": 10
+  },
+  "boundary_conditions": {
+    "top": 0.0,
+    "bottom": 0.0,
+    "left": 0.0,
+    "right": 0.0
+  },
+  "initial_condition": {
+    "type": "sine_mode",
+    "amplitude": 100.0
+  }
+}
