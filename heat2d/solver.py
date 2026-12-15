@@ -32,14 +32,18 @@ def _apply_boundary_conditions(field: np.ndarray, bcs: BoundaryConditions) -> No
     """Apply fixed Dirichlet boundary temperatures in-place.
 
     Array convention is ``field[j, i]`` with ``j`` along ``y`` (0=bottom, -1=top)
-    and ``i`` along ``x`` (0=left, -1=right). Left and right edges are assigned after
-    bottom and top, so corner cells take the left/right values; corner cells are
-    never read by the 5-point interior Laplacian stencil.
+    and ``i`` along ``x`` (0=left, -1=right). Corner nodes are set to the average of
+    the two adjacent edges so diagnostics remain symmetric; corner nodes are never
+    read by the 5-point interior Laplacian stencil.
     """
     field[0, :] = bcs.bottom
     field[-1, :] = bcs.top
     field[:, 0] = bcs.left
     field[:, -1] = bcs.right
+    field[0, 0] = 0.5 * (bcs.bottom + bcs.left)
+    field[0, -1] = 0.5 * (bcs.bottom + bcs.right)
+    field[-1, 0] = 0.5 * (bcs.top + bcs.left)
+    field[-1, -1] = 0.5 * (bcs.top + bcs.right)
 
 
 def _build_initial_field(
@@ -57,11 +61,11 @@ def _build_initial_field(
         field = np.full((ny, nx), float(ic.params["temperature"]), dtype=np.float64)
     elif ic.type == "gaussian_hotspot":
         grid_x, grid_y = np.meshgrid(x, y)
-        cx, cy = ic.params["center"]
+        cx, cy = ic.params.get("center", (lx / 2.0, ly / 2.0))
         sigma = float(ic.params["sigma"])
-        base = float(ic.params["base_temperature"])
+        base = float(ic.params.get("base_temperature", 0.0))
         amp = float(ic.params["amplitude"])
-        r2 = (grid_x - cx) ** 2 + (grid_y - cy) ** 2
+        r2 = (grid_x - float(cx)) ** 2 + (grid_y - float(cy)) ** 2
         field = base + amp * np.exp(-r2 / (2.0 * sigma * sigma))
     elif ic.type == "sine_mode":
         grid_x, grid_y = np.meshgrid(x, y)
@@ -91,11 +95,11 @@ def solve_heat_2d(config: SimulationConfig) -> SimulationResult:
     """
     start_perf = time.perf_counter()
 
-    lx = config.domain.lx
-    ly = config.domain.ly
+    lx = float(config.domain.lx)
+    ly = float(config.domain.ly)
     nx = config.domain.nx
     ny = config.domain.ny
-    alpha = config.physics.alpha
+    alpha = float(config.physics.alpha)
 
     dx = lx / (nx - 1)
     dy = ly / (ny - 1)
@@ -104,9 +108,9 @@ def solve_heat_2d(config: SimulationConfig) -> SimulationResult:
 
     dt_max = 1.0 / (2.0 * alpha * (inv_dx2 + inv_dy2))
     if config.time.dt is None:
-        dt = config.time.cfl_factor * dt_max
+        dt = float(config.time.cfl_factor) * dt_max
     else:
-        dt = config.time.dt
+        dt = float(config.time.dt)
         if dt > dt_max:
             raise ValueError(
                 f"Requested time step dt={dt:.6e} exceeds explicit stability limit "
@@ -121,30 +125,33 @@ def solve_heat_2d(config: SimulationConfig) -> SimulationResult:
 
     t = 0.0
     step = 0
-    t_end = config.time.t_end
-    eps = 1e-12 * max(1.0, t_end)
-
+    t_end = float(config.time.t_end)
     time_series: list[dict[str, float | int]] = [_sample_stats(step, t, u)]
 
-    while t_end - t > eps:
-        remaining = t_end - t
-        if remaining <= dt:
-            step_dt = remaining
-            t_next = t_end
-        else:
-            step_dt = dt
-            t_next = t + step_dt
+    if t_end > 0.0:
+        while t < t_end:
+            remaining = t_end - t
+            if remaining <= dt * (1.0 + 1e-12):
+                step_dt = remaining
+                t_next = t_end
+            else:
+                step_dt = dt
+                t_next = t + step_dt
+                if t_next <= t:
+                    raise ValueError(
+                        "Time step dt is below floating-point resolution for t_end."
+                    )
 
-        lap_x = (u[1:-1, 2:] - 2.0 * u[1:-1, 1:-1] + u[1:-1, :-2]) * inv_dx2
-        lap_y = (u[2:, 1:-1] - 2.0 * u[1:-1, 1:-1] + u[:-2, 1:-1]) * inv_dy2
-        u_next[1:-1, 1:-1] = u[1:-1, 1:-1] + alpha * step_dt * (lap_x + lap_y)
+            lap_x = (u[1:-1, 2:] - 2.0 * u[1:-1, 1:-1] + u[1:-1, :-2]) * inv_dx2
+            lap_y = (u[2:, 1:-1] - 2.0 * u[1:-1, 1:-1] + u[:-2, 1:-1]) * inv_dy2
+            u_next[1:-1, 1:-1] = u[1:-1, 1:-1] + alpha * step_dt * (lap_x + lap_y)
 
-        u, u_next = u_next, u
-        step += 1
-        t = t_next
+            u, u_next = u_next, u
+            step += 1
+            t = t_next
 
-        if step % config.time.save_every == 0 or t_end - t <= eps:
-            time_series.append(_sample_stats(step, t, u))
+            if step % config.time.save_every == 0 or t >= t_end:
+                time_series.append(_sample_stats(step, t, u))
 
     runtime_seconds = time.perf_counter() - start_perf
 
