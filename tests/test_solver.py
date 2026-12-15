@@ -13,6 +13,7 @@ import pytest
 
 import heat2d
 from heat2d.cli import main
+from heat2d.io_utils import write_outputs
 from heat2d.config import (
     BoundaryConditions,
     DomainConfig,
@@ -333,3 +334,116 @@ def test_module_entrypoint_version() -> None:
     )
     assert proc.returncode == 0
     assert "heat2d" in proc.stdout
+
+
+@pytest.mark.parametrize("bad_temp", [True, "25", None])
+def test_uniform_temperature_rejects_invalid_types(tmp_path: Path, bad_temp) -> None:
+    payload = _base_payload()
+    payload["initial_condition"] = {"type": "uniform", "temperature": bad_temp}
+    cfg_path = _write_json(tmp_path / "bad_uniform.json", payload)
+    with pytest.raises(ValueError, match="initial_condition.temperature"):
+        load_config(cfg_path)
+
+
+def test_oversized_json_integer_raises_value_error(tmp_path: Path, capsys) -> None:
+    huge = "1" + "0" * 400
+    for section, key in (("domain", "lx"), ("initial_condition", "temperature")):
+        raw = json.dumps(_base_payload())
+        target = '"lx": 1.0' if key == "lx" else '"temperature": 25.0'
+        replacement = f'"{key}": {huge}'
+        cfg_path = tmp_path / f"overflow_{key}.json"
+        cfg_path.write_text(raw.replace(target, replacement), encoding="utf-8")
+        with pytest.raises(ValueError, match="too large to represent"):
+            load_config(cfg_path)
+        assert main(["--input", str(cfg_path), "--output", str(tmp_path / "out")]) == 1
+        assert "too large to represent" in capsys.readouterr().err.lower()
+
+
+def test_gaussian_tiny_sigma_preserves_finite_peak() -> None:
+    cfg = SimulationConfig(
+        domain=DomainConfig(lx=1.0, ly=1.0, nx=5, ny=5),
+        physics=PhysicsConfig(alpha=0.01),
+        time=TimeConfig(t_end=0.0, cfl_factor=0.8, save_every=1),
+        boundary_conditions=BoundaryConditions(top=20.0, bottom=20.0, left=20.0, right=20.0),
+        initial_condition=InitialCondition(
+            type="gaussian_hotspot",
+            params={
+                "base_temperature": 20.0,
+                "amplitude": 80.0,
+                "sigma": 1e-200,
+                "center": (0.5, 0.5),
+            },
+        ),
+    )
+    result = solve_heat_2d(cfg)
+    assert np.all(np.isfinite(result.temperature))
+    assert result.temperature[2, 2] == pytest.approx(100.0)
+    assert result.temperature[1, 1] == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize(
+    ("lx", "alpha"),
+    [
+        (1e-200, 0.01),
+        (1e200, 0.01),
+        (1e-100, 1e308),
+    ],
+)
+def test_unrepresentable_spacing_or_stability_raises_value_error(lx: float, alpha: float) -> None:
+    cfg = SimulationConfig(
+        domain=DomainConfig(lx=lx, ly=1.0, nx=5, ny=5),
+        physics=PhysicsConfig(alpha=alpha),
+        time=TimeConfig(t_end=0.1, cfl_factor=0.8, save_every=1),
+        boundary_conditions=BoundaryConditions(top=0.0, bottom=0.0, left=0.0, right=0.0),
+        initial_condition=InitialCondition(type="uniform", params={"temperature": 1.0}),
+    )
+    with pytest.raises(ValueError):
+        solve_heat_2d(cfg)
+
+
+def test_large_finite_temperatures_avoid_corner_and_mean_overflow(tmp_path: Path) -> None:
+    big = 1e308
+    cfg = SimulationConfig(
+        domain=DomainConfig(lx=1.0, ly=1.0, nx=5, ny=5),
+        physics=PhysicsConfig(alpha=0.01),
+        time=TimeConfig(t_end=0.0, cfl_factor=0.8, save_every=1),
+        boundary_conditions=BoundaryConditions(top=big, bottom=big, left=big, right=big),
+        initial_condition=InitialCondition(type="uniform", params={"temperature": big}),
+    )
+    result = solve_heat_2d(cfg)
+    assert np.isfinite(result.temperature[0, 0])
+    assert result.temperature[0, 0] == pytest.approx(big)
+    assert np.isfinite(result.time_series[0]["mean_temp"])
+    assert result.time_series[0]["mean_temp"] == pytest.approx(big)
+
+    out_dir = tmp_path / "big_out"
+    written = write_outputs(result, cfg, out_dir, write_plot=False)
+    summary = json.loads(written["summary_json"].read_text(encoding="utf-8"))
+    assert summary["diagnostics"]["mean_temp"] == pytest.approx(big)
+
+
+def test_write_outputs_rejects_nan_and_preserves_existing_files(tmp_path: Path) -> None:
+    cfg = load_config(_write_json(tmp_path / "config.json", _base_payload()))
+    out_dir = tmp_path / "out"
+    sentinel = out_dir / "summary.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sentinel.write_text('{"previous": true}\n', encoding="utf-8")
+
+    result = solve_heat_2d(cfg)
+    result.temperature[1, 1] = float("nan")
+    with pytest.raises(ValueError):
+        write_outputs(result, cfg, out_dir, write_plot=False)
+
+    assert sentinel.read_text(encoding="utf-8") == '{"previous": true}\n'
+
+
+def test_cli_no_plot_removes_stale_png(tmp_path: Path) -> None:
+    cfg_path = _write_json(tmp_path / "config.json", _base_payload())
+    out_dir = tmp_path / "out_rerun"
+
+    assert main(["--input", str(cfg_path), "--output", str(out_dir)]) == 0
+    assert (out_dir / "final_temperature.png").is_file()
+
+    assert main(["--input", str(cfg_path), "--output", str(out_dir), "--no-plot"]) == 0
+    assert (out_dir / "final_temperature.csv").is_file()
+    assert not (out_dir / "final_temperature.png").exists()

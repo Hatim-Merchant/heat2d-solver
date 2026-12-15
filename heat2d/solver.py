@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -40,10 +41,10 @@ def _apply_boundary_conditions(field: np.ndarray, bcs: BoundaryConditions) -> No
     field[-1, :] = bcs.top
     field[:, 0] = bcs.left
     field[:, -1] = bcs.right
-    field[0, 0] = 0.5 * (bcs.bottom + bcs.left)
-    field[0, -1] = 0.5 * (bcs.bottom + bcs.right)
-    field[-1, 0] = 0.5 * (bcs.top + bcs.left)
-    field[-1, -1] = 0.5 * (bcs.top + bcs.right)
+    field[0, 0] = 0.5 * bcs.bottom + 0.5 * bcs.left
+    field[0, -1] = 0.5 * bcs.bottom + 0.5 * bcs.right
+    field[-1, 0] = 0.5 * bcs.top + 0.5 * bcs.left
+    field[-1, -1] = 0.5 * bcs.top + 0.5 * bcs.right
 
 
 def _build_initial_field(
@@ -65,8 +66,11 @@ def _build_initial_field(
         sigma = float(ic.params["sigma"])
         base = float(ic.params.get("base_temperature", 0.0))
         amp = float(ic.params["amplitude"])
-        r2 = (grid_x - float(cx)) ** 2 + (grid_y - float(cy)) ** 2
-        field = base + amp * np.exp(-r2 / (2.0 * sigma * sigma))
+        with np.errstate(over="ignore"):
+            dx_norm = (grid_x - float(cx)) / sigma
+            dy_norm = (grid_y - float(cy)) / sigma
+            exponent = -0.5 * (dx_norm * dx_norm + dy_norm * dy_norm)
+        field = base + amp * np.exp(exponent)
     elif ic.type == "sine_mode":
         grid_x, grid_y = np.meshgrid(x, y)
         amp = float(ic.params["amplitude"])
@@ -78,13 +82,22 @@ def _build_initial_field(
     return field
 
 
+def safe_mean(field: np.ndarray) -> float:
+    """Compute the arithmetic mean without intermediate sum overflow."""
+    with np.errstate(over="ignore"):
+        mean = float(np.mean(field))
+    if math.isfinite(mean):
+        return mean
+    return float(np.sum(field / field.size))
+
+
 def _sample_stats(step: int, current_time: float, field: np.ndarray) -> dict[str, float | int]:
     return {
         "step": step,
         "time": float(current_time),
         "min_temp": float(np.min(field)),
         "max_temp": float(np.max(field)),
-        "mean_temp": float(np.mean(field)),
+        "mean_temp": safe_mean(field),
     }
 
 
@@ -103,12 +116,41 @@ def solve_heat_2d(config: SimulationConfig) -> SimulationResult:
 
     dx = lx / (nx - 1)
     dy = ly / (ny - 1)
-    inv_dx2 = 1.0 / (dx * dx)
-    inv_dy2 = 1.0 / (dy * dy)
+    dx2 = dx * dx
+    dy2 = dy * dy
+    if not (math.isfinite(dx) and math.isfinite(dy) and dx > 0.0 and dy > 0.0):
+        raise ValueError(
+            f"Grid spacing (dx={dx}, dy={dy}) is not representable as a positive finite float."
+        )
+    if not (math.isfinite(dx2) and math.isfinite(dy2) and dx2 > 0.0 and dy2 > 0.0):
+        raise ValueError(
+            f"Squared grid spacing (dx^2={dx2}, dy^2={dy2}) is not representable as a positive finite float."
+        )
 
-    dt_max = 1.0 / (2.0 * alpha * (inv_dx2 + inv_dy2))
+    inv_dx2 = 1.0 / dx2
+    inv_dy2 = 1.0 / dy2
+    denom = 2.0 * alpha * (inv_dx2 + inv_dy2)
+    if not (
+        math.isfinite(inv_dx2)
+        and math.isfinite(inv_dy2)
+        and math.isfinite(denom)
+        and denom > 0.0
+    ):
+        raise ValueError(
+            "Grid spacing or thermal diffusivity produces a non-representable stability denominator."
+        )
+
+    dt_max = 1.0 / denom
+    if not (math.isfinite(dt_max) and dt_max > 0.0):
+        raise ValueError(
+            f"Maximum stable time step dt_max={dt_max} is not representable as a positive finite float."
+        )
     if config.time.dt is None:
         dt = float(config.time.cfl_factor) * dt_max
+        if not (math.isfinite(dt) and dt > 0.0):
+            raise ValueError(
+                f"Computed time step dt={dt} is not representable as a positive finite float."
+            )
     else:
         dt = float(config.time.dt)
         if dt > dt_max:

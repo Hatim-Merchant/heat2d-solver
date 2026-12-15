@@ -65,7 +65,12 @@ def _require_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"'{name}' must be a number, got {type(value).__name__}.")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"'{name}' is too large to represent as a finite float."
+        ) from exc
     if not math.isfinite(num):
         raise ValueError(f"'{name}' must be finite, got {value}.")
     if min_exclusive is not None and num <= min_exclusive:
@@ -216,8 +221,9 @@ def _parse_initial_condition(raw_ic: dict[str, Any], domain: DomainConfig) -> In
         return InitialCondition(
             type=ic_type,
             params={
-                "temperature": float(
-                    _require_key(raw_ic, "temperature", "initial_condition")
+                "temperature": _require_float(
+                    _require_key(raw_ic, "temperature", "initial_condition"),
+                    "initial_condition.temperature",
                 )
             },
         )
@@ -277,8 +283,8 @@ def load_config(path: str | Path) -> SimulationConfig:
     raw_domain = _require_mapping(_require_key(root, "domain", "root"), "domain")
     _reject_unknown_keys(raw_domain, _DOMAIN_KEYS, "domain")
     domain = DomainConfig(
-        lx=float(_require_float(_require_key(raw_domain, "lx", "domain"), "domain.lx")),
-        ly=float(_require_float(_require_key(raw_domain, "ly", "domain"), "domain.ly")),
+        lx=_require_float(_require_key(raw_domain, "lx", "domain"), "domain.lx"),
+        ly=_require_float(_require_key(raw_domain, "ly", "domain"), "domain.ly"),
         nx=_require_int(_require_key(raw_domain, "nx", "domain"), "domain.nx"),
         ny=_require_int(_require_key(raw_domain, "ny", "domain"), "domain.ny"),
     )
