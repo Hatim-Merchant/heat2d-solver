@@ -24,3 +24,7 @@ heat2d = "heat2d.cli:main"
 
 [tool.setuptools]
 packages = ["heat2d"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -326,6 +326,7 @@ def test_cli_error_handling_returns_nonzero(tmp_path: Path, capsys) -> None:
 def test_module_entrypoint_version() -> None:
     proc = subprocess.run(
         [sys.executable, "-m", "heat2d", "--version"],
+        cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
