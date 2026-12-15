@@ -1,0 +1,164 @@
+"""Explicit 2D finite-difference solver for the heat equation."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from heat2d.config import BoundaryConditions, InitialCondition, SimulationConfig
+
+
+@dataclass
+class SimulationResult:
+    """Outputs and diagnostics produced by a 2D heat equation simulation."""
+
+    temperature: np.ndarray
+    x: np.ndarray
+    y: np.ndarray
+    dx: float
+    dy: float
+    dt: float
+    dt_max: float
+    stability_ratio: float
+    num_steps: int
+    t_final: float
+    runtime_seconds: float
+    time_series: list[dict[str, float | int]]
+
+
+def _apply_boundary_conditions(field: np.ndarray, bcs: BoundaryConditions) -> None:
+    """Apply fixed Dirichlet boundary temperatures in-place.
+
+    Array convention is ``field[j, i]`` with ``j`` along ``y`` (0=bottom, -1=top)
+    and ``i`` along ``x`` (0=left, -1=right). Left and right edges are assigned after
+    bottom and top, so corner cells take the left/right values; corner cells are
+    never read by the 5-point interior Laplacian stencil.
+    """
+    field[0, :] = bcs.bottom
+    field[-1, :] = bcs.top
+    field[:, 0] = bcs.left
+    field[:, -1] = bcs.right
+
+
+def _build_initial_field(
+    x: np.ndarray,
+    y: np.ndarray,
+    lx: float,
+    ly: float,
+    ic: InitialCondition,
+    bcs: BoundaryConditions,
+) -> np.ndarray:
+    """Construct the initial temperature array of shape ``(len(y), len(x))``."""
+    ny = len(y)
+    nx = len(x)
+    if ic.type == "uniform":
+        field = np.full((ny, nx), float(ic.params["temperature"]), dtype=np.float64)
+    elif ic.type == "gaussian_hotspot":
+        grid_x, grid_y = np.meshgrid(x, y)
+        cx, cy = ic.params["center"]
+        sigma = float(ic.params["sigma"])
+        base = float(ic.params["base_temperature"])
+        amp = float(ic.params["amplitude"])
+        r2 = (grid_x - cx) ** 2 + (grid_y - cy) ** 2
+        field = base + amp * np.exp(-r2 / (2.0 * sigma * sigma))
+    elif ic.type == "sine_mode":
+        grid_x, grid_y = np.meshgrid(x, y)
+        amp = float(ic.params["amplitude"])
+        field = amp * np.sin(np.pi * grid_x / lx) * np.sin(np.pi * grid_y / ly)
+    else:
+        raise ValueError(f"Unsupported initial condition type: {ic.type!r}")
+
+    _apply_boundary_conditions(field, bcs)
+    return field
+
+
+def _sample_stats(step: int, current_time: float, field: np.ndarray) -> dict[str, float | int]:
+    return {
+        "step": step,
+        "time": float(current_time),
+        "min_temp": float(np.min(field)),
+        "max_temp": float(np.max(field)),
+        "mean_temp": float(np.mean(field)),
+    }
+
+
+def solve_heat_2d(config: SimulationConfig) -> SimulationResult:
+    """Solve the 2D heat equation with an explicit FTCS finite-difference scheme.
+
+    Governing PDE: ``du/dt = alpha * (d^2 u / dx^2 + d^2 u / dy^2)``.
+    """
+    start_perf = time.perf_counter()
+
+    lx = config.domain.lx
+    ly = config.domain.ly
+    nx = config.domain.nx
+    ny = config.domain.ny
+    alpha = config.physics.alpha
+
+    dx = lx / (nx - 1)
+    dy = ly / (ny - 1)
+    inv_dx2 = 1.0 / (dx * dx)
+    inv_dy2 = 1.0 / (dy * dy)
+
+    dt_max = 1.0 / (2.0 * alpha * (inv_dx2 + inv_dy2))
+    if config.time.dt is None:
+        dt = config.time.cfl_factor * dt_max
+    else:
+        dt = config.time.dt
+        if dt > dt_max:
+            raise ValueError(
+                f"Requested time step dt={dt:.6e} exceeds explicit stability limit "
+                f"dt_max={dt_max:.6e}."
+            )
+
+    x = np.linspace(0.0, lx, nx, dtype=np.float64)
+    y = np.linspace(0.0, ly, ny, dtype=np.float64)
+
+    u = _build_initial_field(x, y, lx, ly, config.initial_condition, config.boundary_conditions)
+    u_next = u.copy()
+
+    t = 0.0
+    step = 0
+    t_end = config.time.t_end
+    eps = 1e-12 * max(1.0, t_end)
+
+    time_series: list[dict[str, float | int]] = [_sample_stats(step, t, u)]
+
+    while t_end - t > eps:
+        remaining = t_end - t
+        if remaining <= dt:
+            step_dt = remaining
+            t_next = t_end
+        else:
+            step_dt = dt
+            t_next = t + step_dt
+
+        lap_x = (u[1:-1, 2:] - 2.0 * u[1:-1, 1:-1] + u[1:-1, :-2]) * inv_dx2
+        lap_y = (u[2:, 1:-1] - 2.0 * u[1:-1, 1:-1] + u[:-2, 1:-1]) * inv_dy2
+        u_next[1:-1, 1:-1] = u[1:-1, 1:-1] + alpha * step_dt * (lap_x + lap_y)
+
+        u, u_next = u_next, u
+        step += 1
+        t = t_next
+
+        if step % config.time.save_every == 0 or t_end - t <= eps:
+            time_series.append(_sample_stats(step, t, u))
+
+    runtime_seconds = time.perf_counter() - start_perf
+
+    return SimulationResult(
+        temperature=u,
+        x=x,
+        y=y,
+        dx=dx,
+        dy=dy,
+        dt=dt,
+        dt_max=dt_max,
+        stability_ratio=dt / dt_max,
+        num_steps=step,
+        t_final=t,
+        runtime_seconds=runtime_seconds,
+        time_series=time_series,
+    )
