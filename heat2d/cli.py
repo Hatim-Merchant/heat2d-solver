@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Sequence
 
@@ -13,11 +14,23 @@ from heat2d.io_utils import write_outputs
 from heat2d.solver import solve_heat_2d
 
 
+def _package_version() -> str:
+    try:
+        return version("heat2d-solver")
+    except PackageNotFoundError:
+        return "0.1.0"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for the heat2d CLI."""
     parser = argparse.ArgumentParser(
         prog="heat2d",
         description="Solve the 2D heat equation on a rectangular domain.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {_package_version()}",
     )
     parser.add_argument(
         "-i",
@@ -63,6 +76,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Error: I/O failure: {exc}", file=sys.stderr)
         return 1
 
     print(

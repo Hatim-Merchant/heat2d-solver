@@ -7,14 +7,12 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-import matplotlib
 import numpy as np
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
-from heat2d.config import SimulationConfig  # noqa: E402
-from heat2d.solver import SimulationResult  # noqa: E402
+from heat2d.config import SimulationConfig
+from heat2d.solver import SimulationResult
 
 
 def write_outputs(
@@ -30,7 +28,7 @@ def write_outputs(
     written: dict[str, Path] = {}
 
     final_csv = out_path / "final_temperature.csv"
-    np.savetxt(final_csv, result.temperature, delimiter=",", fmt="%.6f")
+    np.savetxt(final_csv, result.temperature, delimiter=",", fmt="%.12g")
     written["final_temperature_csv"] = final_csv
 
     series_csv = out_path / "time_series.csv"
@@ -69,24 +67,23 @@ def write_outputs(
 
     if write_plot:
         plot_png = out_path / "final_temperature.png"
-        fig, ax = plt.subplots(figsize=(6.5, 5.2), dpi=150)
-        try:
-            im = ax.imshow(
-                result.temperature,
-                origin="lower",
-                extent=[0.0, config.domain.lx, 0.0, config.domain.ly],
-                aspect="auto",
-                cmap="inferno",
-            )
-            cbar = fig.colorbar(im, ax=ax)
-            cbar.set_label("Temperature")
-            ax.set_xlabel("x")
-            ax.set_ylabel("y")
-            ax.set_title(f"2D Heat Equation at t = {result.t_final:.4g}")
-            fig.tight_layout()
-            fig.savefig(plot_png)
-        finally:
-            plt.close(fig)
+        fig = Figure(figsize=(6.5, 5.2), dpi=150)
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(111)
+        im = ax.imshow(
+            result.temperature,
+            origin="lower",
+            extent=[0.0, config.domain.lx, 0.0, config.domain.ly],
+            aspect="equal",
+            cmap="inferno",
+        )
+        cbar = fig.colorbar(im, ax=ax)
+        cbar.set_label("Temperature")
+        ax.set_xlabel("x")
+        ax.set_ylabel("y")
+        ax.set_title(f"2D Heat Equation at t = {result.t_final:.4g}")
+        fig.tight_layout()
+        fig.savefig(plot_png)
         written["final_temperature_png"] = plot_png
 
     return written
